@@ -55,6 +55,17 @@ All five steps are in the engine. The engine plays a season out of a pack:
   cabin is the pack's painting, with live needles, the gear in the gate and the wheel, and the
   road is drawn in depth beyond the glass. A car with no cockpit is raced from the side. The
   car's torque curve, gears, weight, grip and turbo are the pack's; the parts fitted change them.
+- **How a pass feels**: every change up is graded against where the next gear pulls harder
+  than this one (the torque and the turbo, worked out for the car as it stands): PERFECT, GOOD,
+  EARLY or LATE, called out big for a moment, with the launch and the reaction time called out
+  off the line. The timeslip counts the perfect shifts and says by how much it was won or lost.
+  The best clean pass in each car is kept with the game, shown while staged, and a new one is
+  called out on the slip. From the seat the view shakes off the line, widens with speed, and the
+  strip has distance boards and a chequered gantry at the finish.
+- **Screens with no picture**: a pack with no title picture gets a street at night with the
+  start car on it and the pack's name in chrome; a place with no picture is drawn as a room or
+  out of doors in its backdrop colour, with lamps that light after dark. Words on the town's
+  windshield keep clear of the gauges and the map.
 - **The town**: a map of blocks and streets, driven from the seat, over hills if the map has
   them, with mountains along the horizon and trees on the open ground. Buildings are what the map
   says they are; other cars are about. A map in the corner shows the blocks, where there is to

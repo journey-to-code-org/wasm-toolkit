@@ -46,6 +46,30 @@ pub struct Controls {
     pub clutch: bool,
 }
 
+/// How a shift up was timed, against the engine speed that pulls hardest through the change: the
+/// revs where the next gear starts to push harder than this one, or the redline if it never does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Shift {
+    /// Within a few hundred revs of the best point.
+    Perfect,
+    Good,
+    /// Well short of it: the next gear is still too tall to pull as hard.
+    Early,
+    /// Past it, or sat on the limiter, where the engine stops pushing.
+    Late,
+}
+
+impl Shift {
+    pub fn words(self) -> &'static str {
+        match self {
+            Shift::Perfect => "PERFECT SHIFT",
+            Shift::Good => "GOOD SHIFT",
+            Shift::Early => "EARLY SHIFT",
+            Shift::Late => "LATE SHIFT",
+        }
+    }
+}
+
 /// Either side of a car's best launch speed, how far the revs can be and still make a good start.
 pub const BAND: f64 = 600.0;
 
@@ -126,6 +150,19 @@ pub struct Race {
     pub abuse: f64,
     /// In first with the clutch in, on the line, waiting to let it out.
     pub held: bool,
+    /// Ticks in this gear with the engine on its limiter.
+    limited: i32,
+    /// The last shift up and how it was timed, and how many ticks ago it was.
+    pub last_shift: Option<(Shift, i32)>,
+    /// Shifts up made by hand, and how many of them were perfect.
+    pub shifts: u32,
+    pub perfect: u32,
+    /// Ticks since the launch.
+    pub since_go: i32,
+    /// The best clean pass on record before this one, in milliseconds (0 for none), and whether
+    /// this one beat it. The game fills these in; the race only shows them.
+    pub best: i32,
+    pub new_best: bool,
 }
 
 impl Race {
@@ -139,6 +176,7 @@ impl Race {
             phase: Phase::Stage, gear: 0, rpm: IDLE, boost: 0.0, pos: 0.0, v: 0.0, launch: 0.0, shift: 0, clock: 0, tree: 0,
             red: false, rt: 0, sixty: 0, et: 0, mph: 0, rival_et, rival_rt, rival_pos: 0.0, won: false, strain: 0.0, blown: false, net: false,
             lean: 0.0, drift: 0.0, sideways: 0.0, wheel: 0.0, out: 0, spin: false, start: Launch::None, smoke: 0.0, abuse: 0.0, held: false,
+            limited: 0, last_shift: None, shifts: 0, perfect: 0, since_go: 0, best: 0, new_best: false,
         }
     }
 
@@ -189,6 +227,48 @@ impl Race {
             }
         }
         t[t.len() - 1][1]
+    }
+
+    /// What the engine pulls with at these revs, turbo and all, once the turbo has caught up.
+    fn pull(&self, rpm: f64) -> f64 {
+        let part = match &self.boost_kind {
+            Some(b) => 0.45 + 0.55 * ((rpm - b.from) * b.psi / 2200.0).clamp(0.0, b.psi) / self.stock_psi,
+            None => 1.0,
+        };
+        self.torque(rpm) * part
+    }
+
+    /// The engine speed to shift up out of `gear` at: the first revs at which the next gear, at the
+    /// revs it drops to, pushes harder than this one; the redline if it never does. The top gear
+    /// has nowhere to go, so it is the redline too.
+    pub fn shift_point(&self, gear: usize) -> f64 {
+        let (n, top) = (self.drive.gears.len(), self.drive.redline);
+        if gear == 0 || gear >= n {
+            return top;
+        }
+        let (a, b) = (self.drive.gears[gear - 1], self.drive.gears[gear]);
+        let mut rpm = (top - 3000.0).max(IDLE);
+        while rpm < top {
+            if self.pull(rpm * b / a) * b >= self.pull(rpm) * a {
+                return rpm;
+            }
+            rpm += 25.0;
+        }
+        top
+    }
+
+    /// How a shift up from the gear it is in, at the revs it is at, is timed.
+    pub fn grade_shift(&self) -> Shift {
+        let off = self.rpm - self.shift_point(self.gear);
+        if self.limited > 4 || off > 700.0 {
+            Shift::Late
+        } else if (-400.0..=300.0).contains(&off) {
+            Shift::Perfect
+        } else if off >= -1000.0 {
+            Shift::Good
+        } else {
+            Shift::Early
+        }
     }
 
     fn ratio(&self) -> f64 {
@@ -250,6 +330,12 @@ impl Race {
             c.up = if self.gear == 0 { c.throttle && self.phase == Phase::Tree && self.tree + 1 >= TREE_STEP * 3 + 8 } else { self.phase == Phase::Run && self.shift == 0 && self.rpm > self.drive.redline - 300.0 };
         }
         self.spin = false;
+        if let Some((_, ago)) = self.last_shift.as_mut() {
+            *ago += 1;
+        }
+        if self.phase == Phase::Run {
+            self.since_go += 1;
+        }
         if self.phase == Phase::Slip {
             // Past the line: off the throttle and on the brakes.
             self.v = (self.v - 8.0 / HZ).max(0.0);
@@ -298,13 +384,24 @@ impl Race {
                 self.gear = 1;
                 self.go(green, since_green);
             } else if self.gear > 0 && self.gear < self.drive.gears.len() {
+                if manual && self.phase == Phase::Run {
+                    // Shifted by hand: how well, said on the screen and counted for the timeslip.
+                    let grade = self.grade_shift();
+                    self.last_shift = Some((grade, 0));
+                    self.shifts += 1;
+                    if grade == Shift::Perfect {
+                        self.perfect += 1;
+                    }
+                }
                 self.gear += 1;
                 self.shift = 5;
+                self.limited = 0;
             }
         }
         if c.down && self.gear > 1 {
             self.gear -= 1;
             self.shift = 5;
+            self.limited = 0;
         }
         if (self.gear == 0 || self.held) && manual {
             // Out of gear, or the clutch in: the revs go where your foot puts them, up to the
@@ -341,6 +438,9 @@ impl Race {
         self.spraying = false;
         // Held flat against the limiter in gear, an engine does not last: a second and a half of it,
         // and something lets go. Shifting, or lifting, gives it back.
+        if self.phase == Phase::Run && self.rpm >= self.drive.redline - 30.0 {
+            self.limited += 1;
+        }
         if c.throttle && self.rpm >= self.drive.redline && self.phase == Phase::Run {
             self.strain += 1.0;
             if self.strain > BLOWS_AT {
