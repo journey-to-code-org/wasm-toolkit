@@ -9,7 +9,7 @@ use crate::gfx::{ramp, shade, Screen, Tint, BLACK, WHITE};
 use crate::host::tone;
 use crate::g3d::{Cam, Scene3, V3};
 use crate::pack::{Boost, Car, Cockpit, Dial, Job, Pack, Part, Place, Rival, Slot, Spot};
-use crate::race::{Controls, Phase, Race, QUARTER};
+use crate::race::{Controls, Launch, Phase, Race, Shift, QUARTER};
 use crate::town::{Pedals, Town};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -196,6 +196,9 @@ pub struct State {
     /// Cars bought and on a trailer: the day each gets here, the car, and where it is from.
     #[serde(default)]
     pub coming: Vec<(i32, Owned, String)>,
+    /// The best clean pass down the strip in each kind of car, in milliseconds.
+    #[serde(default)]
+    pub best: BTreeMap<String, i32>,
 }
 
 /// A car in today's paper.
@@ -1600,6 +1603,7 @@ impl Game {
         if let Some(spray) = spray {
             (race.shot, race.bottle) = spray;
         }
+        race.best = self.owned().and_then(|o| self.state.best.get(&o.car)).copied().unwrap_or(0);
         self.race = Some(race);
         self.scene = Scene::Race;
     }
@@ -2730,6 +2734,22 @@ impl Game {
             let hz = (race.rpm / 40.0) as i32;
             self.hum(hz);
         }
+        if was != Phase::Slip {
+            self.mark_best();
+        }
+    }
+
+    /// Over the line clean: the best pass on record in this kind of car, if it beat it.
+    fn mark_best(&mut self) {
+        let Some(car) = self.owned().map(|o| o.car.clone()) else { return };
+        let Some(r) = self.race.as_mut() else { return };
+        if r.phase != Phase::Slip || r.et <= 0 || r.red || r.out != 0 || r.blown {
+            return;
+        }
+        if r.best == 0 || r.et < r.best {
+            r.new_best = true;
+            self.state.best.insert(car, r.et);
+        }
     }
 
     // ---- Drawing ----
@@ -2850,25 +2870,115 @@ impl Game {
 
     fn draw_title(&self, s: &mut Screen) {
         s.vgrad(0, 0, 320, 240, ramp("NAVY"), 3, 14);
-        if let Some(pic) = self.pack.manifest.title.as_ref().and_then(|n| self.pack.pictures.get(n)) {
+        let y = if let Some(pic) = self.pack.manifest.title.as_ref().and_then(|n| self.pack.pictures.get(n)) {
             s.picture(pic, 0, 0);
+            190
         } else {
-            let name = self.pack.manifest.name.to_uppercase();
-            for (i, line) in wrap(&name, 18).iter().enumerate() {
-                let x = 160 - line.len() as i32 * 8;
-                s.text_big(x + 1, 61 + i as i32 * 22, line, shade(ramp("RED"), 14), 2);
-                s.text_big(x, 60 + i as i32 * 22, line, shade(ramp("GOLD"), 27), 2);
+            self.draw_attract(s);
+            212
+        };
+        if self.saved && self.sure {
+            s.text_sh(92, y, "ENTER: CARRY ON", WHITE, BLACK);
+            s.text_sh(28, y + 13, "E AGAIN: START OVER, AND LOSE IT", shade(ramp("RED"), 27), BLACK);
+        } else if self.saved {
+            s.text_sh(92, y, "ENTER: CARRY ON", WHITE, BLACK);
+            s.text_sh(100, y + 13, "E: A NEW GAME", shade(ramp("CHROME"), 20), BLACK);
+        } else if (self.ticks / 15) & 1 == 1 {
+            s.text_sh(116, y + 8, "PRESS ENTER", WHITE, BLACK);
+        }
+    }
+
+    /// The title for a pack with no picture of its own: its name in chrome over a car out on the
+    /// road at night, the town going by behind it.
+    fn draw_attract(&self, s: &mut Screen) {
+        let t = self.ticks as i32;
+        let m = &self.pack.manifest;
+        let (horizon, road) = (118, 150);
+        s.vgrad(0, 0, 320, horizon, ramp("NAVY"), 1, 10);
+        s.vgrad(0, horizon - 26, 320, 26, ramp("VIOLET"), 4, 10);
+        for i in 0..90u32 {
+            let h = hash(i * 7 + 3);
+            let (x, y) = ((h % 320) as i32, ((h >> 9) % 96) as i32);
+            if hash(i + (t / 6) as u32) % 9 != 0 {
+                s.pset(x, y, shade(ramp("WHITE"), 14 + ((h >> 20) % 14) as i32));
             }
         }
-        if self.saved && self.sure {
-            s.text_sh(92, 190, "ENTER: CARRY ON", WHITE, BLACK);
-            s.text_sh(28, 204, "E AGAIN: START OVER, AND LOSE IT", shade(ramp("RED"), 27), BLACK);
-        } else if self.saved {
-            s.text_sh(92, 190, "ENTER: CARRY ON", WHITE, BLACK);
-            s.text_sh(100, 204, "E: A NEW GAME", shade(ramp("CHROME"), 20), BLACK);
-        } else if (self.ticks / 15) & 1 == 1 {
-            s.text_sh(116, 200, "PRESS ENTER", WHITE, BLACK);
+        // Mountains far off, barely moving; the town nearer, going by; poles at the roadside, fast.
+        for x in 0..320 {
+            let f = (x + t / 6) as f64;
+            let ridge = 98.0 - 9.0 * (f * 0.021).sin() - 5.0 * (f * 0.057 + 1.3).sin();
+            s.rect(x, ridge as i32, 1, horizon - ridge as i32, shade(ramp("INDIGO"), 4));
         }
+        let scroll = t / 2;
+        for slot in (scroll / 22 - 1)..(scroll / 22 + 16) {
+            let h = hash(slot as u32 ^ 0x5eed);
+            let (x, w, tall) = (slot * 22 - scroll, 14 + (h % 9) as i32, 10 + ((h >> 4) % 26) as i32);
+            if h % 5 == 0 {
+                continue;
+            }
+            s.rect(x, horizon - tall, w, tall, shade(ramp("NAVY"), 3));
+            for wy in (horizon - tall + 3..horizon - 2).step_by(4) {
+                for wx in (x + 2..x + w - 2).step_by(4) {
+                    if hash((wx * 31 + wy * 17) as u32 ^ h) % 3 == 0 {
+                        s.rect(wx, wy, 2, 2, shade(ramp("GOLD"), 18 + (h >> 12) as i32 % 8));
+                    }
+                }
+            }
+        }
+        s.vgrad(0, horizon, 320, road - horizon, ramp("FOREST"), 2, 5);
+        s.vgrad(0, road, 320, 240 - road, ramp("ASPHALT"), 6, 3);
+        s.rect(0, road, 320, 1, shade(ramp("CHROME"), 12));
+        let fast = t * 9;
+        for i in -1..8 {
+            let x = i * 60 - fast.rem_euclid(60);
+            s.rect(x, 205, 34, 2, shade(ramp("YELLOW"), 22));
+        }
+        for i in -1..3 {
+            let x = i * 160 - (t * 5).rem_euclid(160) + 40;
+            s.rect(x, road - 52, 2, 52, shade(ramp("CHROME"), 7));
+            s.rect(x - 10, road - 52, 12, 2, shade(ramp("CHROME"), 9));
+            s.disc(x - 10, road - 50, 3, shade(ramp("CREAM"), 24));
+            s.disc(x - 10, road - 50, 1, shade(ramp("WHITE"), 31));
+        }
+        // The car: the one the season starts with, or the first there is, lamps on.
+        let id = m.start.car.clone().or_else(|| m.cars.keys().next().cloned());
+        if let Some((id, car)) = id.and_then(|id| m.cars.get(&id).map(|c| (id.clone(), c))) {
+            let wide = self.pack.pictures.get(&car.side).map_or(200, |p| p.w);
+            let bob = if hash((t / 3) as u32) % 4 == 0 { 1 } else { 0 };
+            s.darken(160 - wide / 2 + 6, 196, wide - 12, 4, 6);
+            self.draw_car(s, &id, car.paint.as_deref(), true, 160 - wide / 2, 198 - bob, false);
+        }
+        // The name, in chrome: the last word big and the rest over it.
+        let name = m.name.to_uppercase();
+        let mut words: Vec<&str> = name.split_whitespace().collect();
+        let last = words.pop().unwrap_or("");
+        let small = words.join(" ");
+        let big = (2..=4).rev().find(|&k| last.len() as i32 * 8 * k <= 304).unwrap_or(1);
+        let mut y = 14;
+        if !small.is_empty() {
+            let k = if small.len() as i32 * 16 <= 304 { 2 } else { 1 };
+            Self::chrome(s, 160 - small.len() as i32 * 4 * k, y, &small, k, t);
+            y += 8 * k + 6;
+        }
+        Self::chrome(s, 160 - last.len() as i32 * 4 * big, y, last, big, t);
+    }
+
+    /// Letters in chrome: a shadow, a red edge, gold that fades and comes back down the letter,
+    /// and a glint that runs across now and then.
+    fn chrome(s: &mut Screen, x: i32, y: i32, text: &str, k: i32, t: i32) {
+        let h = 8 * k;
+        s.text_big(x + k, y + k + 1, text, BLACK, k);
+        s.text_big(x + 1, y + 1, text, shade(ramp("MAROON"), 14), k);
+        for band in 0..h {
+            let f = band * 32 / h;
+            let tone = if f < 12 { 30 - f } else if f < 18 { 16 } else { 16 + (f - 18) };
+            s.clip(0, y + band, 320, 1);
+            s.text_big(x, y, text, shade(ramp("GOLD"), tone), k);
+        }
+        let glint = (t * 6).rem_euclid(720) - 200;
+        s.clip(glint, y, 4, h);
+        s.text_big(x, y, text, shade(ramp("WHITE"), 31), k);
+        s.clip_off();
     }
 
     fn draw_place(&self, s: &mut Screen) {
@@ -2878,7 +2988,7 @@ impl Game {
                 s.clear(BLACK);
                 s.picture(pic, 0, 0);
             }
-            None => s.vgrad(0, 0, 320, 200, ramp(place.backdrop.as_deref().unwrap_or("NAVY")), 4, 14),
+            None => self.draw_backdrop(s, place),
         }
         // Whoever is standing about is behind the cars; whoever you are racing is in front of theirs.
         for p in &place.people {
@@ -2904,6 +3014,9 @@ impl Game {
         }
         if place.outdoors && self.dark() > 0 {
             s.darken(0, 0, 320, 200, if self.dark() == 1 { 5 } else { 11 });
+        }
+        if place.picture.is_none() && place.outdoors {
+            self.draw_lamps(s, place);
         }
         if self.scene == Scene::Place && self.hints {
             // Everything there is to pick that the picture does not mark: a box round each.
@@ -2949,6 +3062,93 @@ impl Game {
         } else {
             let line = self.note.clone().or(under).unwrap_or_else(|| if self.hints { "Point at a box. H hides them.".into() } else { "Look round. H shows what there is.".into() });
             self.panel(s, &place.title, &line, &clock);
+        }
+    }
+
+    /// A place with no picture: drawn from its backdrop color. Out of doors, a sky in it over hills
+    /// and a lot with poles; a gray backdrop is the ground instead, under a plain sky. Indoors, a
+    /// wall in it and a concrete floor.
+    fn draw_backdrop(&self, s: &mut Screen, place: &Place) {
+        let name = place.backdrop.as_deref().unwrap_or("NAVY");
+        let theme = ramp(name);
+        let seed = place.title.bytes().fold(7u32, |h, b| hash(h ^ b as u32));
+        if !place.outdoors {
+            s.vgrad(0, 0, 320, 120, theme, 7, 13);
+            for x in (20..320).step_by(48) {
+                s.rect(x, 0, 1, 114, shade(theme, 5));
+            }
+            for x in [40, 200] {
+                s.rect(x, 3, 80, 3, shade(ramp("CREAM"), 30));
+                s.darken(x - 4, 6, 88, 3, 3);
+            }
+            s.rect(0, 114, 320, 6, shade(theme, 4));
+            s.vgrad(0, 120, 320, 80, ramp("CONCRETE"), 13, 7);
+            for (y, x) in [(128, 120), (142, 70), (166, 0)] {
+                s.rect(x, y, 320 - 2 * x, 1, shade(ramp("CONCRETE"), 6));
+            }
+            return;
+        }
+        let gray = ["CONCRETE", "GRAY", "ASPHALT", "SILVER", "CHROME"].iter().any(|g| g.eq_ignore_ascii_case(name));
+        let (sky, ground) = if gray { (ramp("SKY"), theme) } else { (theme, ramp("ASPHALT")) };
+        let night = !gray && ["NAVY", "INDIGO", "VIOLET", "MAROON"].iter().any(|g| g.eq_ignore_ascii_case(name));
+        let horizon = 104;
+        s.vgrad(0, 0, 320, horizon, sky, if night { 3 } else { 14 }, if night { 13 } else { 22 });
+        if night {
+            for i in 0..60u32 {
+                let h = hash(i * 13 + seed);
+                s.pset((h % 320) as i32, ((h >> 9) % 80) as i32, shade(ramp("WHITE"), 14 + ((h >> 20) % 12) as i32));
+            }
+        }
+        // Two ridges of hills, the far one paler, and trees along the near one.
+        let phase = (seed % 100) as f64 * 0.1;
+        for x in 0..320 {
+            let f = x as f64;
+            let far = 82.0 - 10.0 * (f * 0.017 + phase).sin() - 4.0 * (f * 0.051 + phase * 2.0).sin();
+            let near = 94.0 - 6.0 * (f * 0.029 + phase * 3.0).sin() - (hash(x as u32 / 3 + seed) % 4) as f64;
+            s.rect(x, far as i32, 1, horizon - far as i32, shade(if night { ramp("INDIGO") } else { sky }, if night { 5 } else { 9 }));
+            s.rect(x, near as i32, 1, horizon - near as i32, shade(ramp("FOREST"), if night { 3 } else { 9 }));
+        }
+        s.vgrad(0, horizon, 320, 200 - horizon, ground, if gray { 14 } else { 6 }, if gray { 9 } else { 11 });
+        s.rect(0, horizon, 320, 1, shade(ground, if gray { 8 } else { 4 }));
+        if gray {
+            // Slabs of concrete, their joints running away to the hills.
+            for y in [116, 134, 162] {
+                s.rect(0, y, 320, 1, shade(ground, 8));
+            }
+            for i in -4..=4 {
+                s.line(160 + i * 24, horizon + 1, 160 + i * 110, 199, shade(ground, 8));
+            }
+        } else {
+            // Lines for parking, faded.
+            for i in -6..=6 {
+                s.line(160 + i * 26, horizon + 6, 160 + i * 64, horizon + 30, shade(ramp("WHITE"), 13));
+            }
+        }
+        for x in Self::poles(seed) {
+            s.rect(x, horizon - 46, 2, 54, shade(ramp("CHROME"), 7));
+            s.rect(x - 9, horizon - 46, 11, 2, shade(ramp("CHROME"), 9));
+            s.rect(x - 11, horizon - 45, 5, 2, shade(ramp("CHROME"), 12));
+        }
+    }
+
+    /// Where a place's lamp poles stand.
+    fn poles(seed: u32) -> [i32; 3] {
+        [30 + (seed % 40) as i32, 150 + ((seed >> 8) % 40) as i32, 270 + ((seed >> 16) % 30) as i32]
+    }
+
+    /// The lamps on a drawn place's poles, lit after dark and under a night sky: drawn over the
+    /// dark, since they are what is lit.
+    fn draw_lamps(&self, s: &mut Screen, place: &Place) {
+        let name = place.backdrop.as_deref().unwrap_or("NAVY");
+        let night = ["NAVY", "INDIGO", "VIOLET", "MAROON"].iter().any(|g| g.eq_ignore_ascii_case(name));
+        if !night && self.dark() == 0 {
+            return;
+        }
+        let seed = place.title.bytes().fold(7u32, |h, b| hash(h ^ b as u32));
+        for x in Self::poles(seed) {
+            s.disc(x - 9, 59, 4, shade(ramp("CREAM"), 20));
+            s.disc(x - 9, 59, 2, shade(ramp("CREAM"), 29));
+            s.rect(x - 10, 59, 3, 1, shade(ramp("WHITE"), 31));
         }
     }
 
@@ -3490,6 +3690,11 @@ impl Game {
             _ => "",
         };
         s.text_sh(160 - say.len() as i32 * 4, say_y, say, if r.red { shade(ramp("RED"), 28) } else { WHITE }, BLACK);
+        if r.phase == Phase::Stage && r.best > 0 && versus.is_none() {
+            let best = format!("YOUR BEST {}", ms(r.best));
+            s.text_sh(160 - best.len() as i32 * 4, say_y + 11, &best, shade(ramp("GOLD"), 27), BLACK);
+        }
+        self.draw_callouts(s, r, say_y);
 
         if r.phase == Phase::Slip {
             // The timeslip.
@@ -3503,17 +3708,65 @@ impl Game {
                 s.text(100, 56 + i as i32 * 12, label, ink);
                 s.text(164, 56 + i as i32 * 12, value, if r.red && i == 0 { red } else { ink });
             }
+            if r.shifts > 0 && r.et > 0 {
+                // Shifts by hand, and how many were on the money.
+                s.text(100, 104, "PERFECT", ink);
+                s.text(164, 104, &format!("{} OF {}", r.perfect, r.shifts), if r.perfect == r.shifts { shade(ramp("FOREST"), 14) } else { ink });
+            }
             if !r.alone() {
-                s.text(100, 110, if versus.is_some() { "THEM" } else { "HIM" }, ink);
-                s.text(164, 110, &match &versus { Some((_, theirs)) => theirs.clone().unwrap_or_else(|| "...".into()), None => ms(r.rival_rt + r.rival_et) }, ink);
+                let theirs = r.rival_rt + r.rival_et;
+                s.text(100, 116, if versus.is_some() { "THEM" } else { "HIM" }, ink);
+                s.text(164, 116, &match &versus { Some((_, theirs)) => theirs.clone().unwrap_or_else(|| "...".into()), None => ms(theirs) }, ink);
+                let by = |m: i32| ms(m.abs()).trim_start_matches('0').to_string();
                 let (words, c) = if let Some((words, _)) = &versus {
-                    (*words, if r.won { shade(ramp("FOREST"), 14) } else { red })
-                } else if r.blown { ("IT LET GO.", red) } else if r.out != 0 { ("OVER THE LINE.", red) } else if r.won { ("YOU WIN.", shade(ramp("FOREST"), 14)) } else if r.red { ("RED LIGHT.", red) } else if r.et > 0 { ("YOU LOSE.", red) } else { ("HE IS GONE.", red) };
-                s.text(100, 126, words, c);
+                    (words.to_string(), if r.won { shade(ramp("FOREST"), 14) } else { red })
+                } else if r.blown { ("IT LET GO.".into(), red) } else if r.out != 0 { ("OVER THE LINE.".into(), red) } else if r.won { (format!("YOU WIN BY {}", by(theirs - r.et)), shade(ramp("FOREST"), 14)) } else if r.red { ("RED LIGHT.".into(), red) } else if r.et > 0 { (format!("LOST BY {}", by(r.et - theirs)), red) } else { ("HE IS GONE.".into(), red) };
+                s.text(100, 128, &words, c);
             }
             if versus.as_ref().is_none_or(|v| v.0 != "WAITING FOR THEM") {
-                s.text(100, 140, "ENTER", shade(ramp("BROWN"), 14));
+                s.text(100, 142, "ENTER", shade(ramp("BROWN"), 14));
             }
+            if r.new_best && (self.ticks / 10) % 3 != 0 {
+                s.text(148, 142, "NEW BEST!", red);
+            } else if r.best > 0 && !r.new_best && r.et > 0 {
+                s.text(148, 142, &format!("PB {}", ms(r.best)), shade(ramp("BROWN"), 14));
+            }
+        }
+    }
+
+    /// What the last thing your hands did came to, said big over the road for a moment: how the
+    /// launch went and the reaction it was made on, then how each shift up was timed.
+    fn draw_callouts(&self, s: &mut Screen, r: &Race, say_y: i32) {
+        if r.phase != Phase::Run || r.red {
+            return;
+        }
+        let shout = |s: &mut Screen, words: &str, c: u16, y: i32, ago: i32| {
+            // In with a jump, and gone with a flicker.
+            if ago > 26 && ago % 4 < 2 {
+                return;
+            }
+            let lift = if ago < 3 { 3 - ago } else { 0 };
+            let x = 160 - words.len() as i32 * 8;
+            s.text_big(x + 2, y + 2 - lift, words, BLACK, 2);
+            s.text_big(x, y - lift, words, c, 2);
+        };
+        // Under the tree and over the road, clear of the line of words below.
+        let y = (say_y - 32).max(30);
+        if let Some((grade, ago)) = r.last_shift.filter(|&(_, ago)| ago < 34) {
+            let c = match grade {
+                Shift::Perfect => shade(ramp("GOLD"), 29),
+                Shift::Good => shade(ramp("LIME"), 27),
+                Shift::Early | Shift::Late => shade(ramp("ORANGE"), 27),
+            };
+            shout(s, grade.words(), c, y, ago);
+        } else if r.since_go < 40 && r.start == Launch::Good {
+            let (words, c) = if r.rt <= 100 { ("GREAT LAUNCH", shade(ramp("GOLD"), 29)) } else { ("GOOD LAUNCH", shade(ramp("LIME"), 27)) };
+            shout(s, words, c, y, r.since_go);
+            let rt = format!("REACTION {}", ms(r.rt));
+            s.text_sh(160 - rt.len() as i32 * 4, y + 21, &rt, WHITE, BLACK);
+        } else if r.since_go < 40 && r.start != Launch::None {
+            let rt = format!("REACTION {}", ms(r.rt));
+            s.text_sh(160 - rt.len() as i32 * 4, y + 21, &rt, WHITE, BLACK);
         }
     }
 
@@ -3583,19 +3836,29 @@ impl Game {
 
     /// The strip from the seat, at night: two lanes, the walls, the floodlights and the tree.
     fn draw_race_seat(&self, s: &mut Screen, r: &Race, seat: &Cockpit) {
-        let (view, horizon) = (seat.view_h, seat.view_h * 62 / 136);
+        // The car shakes: hard off the line and with the tires spinning, a buzz at speed.
+        let shake = match r.phase {
+            Phase::Run if r.spin || r.since_go < 10 => 2,
+            Phase::Run if r.v > 30.0 && hash(self.ticks) % 3 == 0 => 1,
+            _ => 0,
+        };
+        let jig = if shake == 0 { 0 } else { (hash(self.ticks.wrapping_mul(7) + 1) % (2 * shake as u32 + 1)) as i32 - shake };
+        let (view, horizon) = (seat.view_h, seat.view_h * 62 / 136 + jig);
         let at = |x: f64, y: f64, z: f64| -> V3 { [x, y, z] };
         s.vgrad(0, 0, 320, horizon, ramp("NAVY"), 1, 7);
         s.vgrad(0, horizon, 320, view - horizon, ramp("ASPHALT"), 5, 10);
         s.clip(0, 0, 320, view);
-        let cam = Cam { pos: [-3.0 + r.drift, 1.125, r.pos], yaw: 0.0, pitch: 0.0, focal: 200.0, cx: 160, cy: horizon };
+        // The view widens as the speed comes up, and the strip rushes in at the edges.
+        let focal = 200.0 - (r.v.min(55.0) / 55.0) * 30.0;
+        let cam = Cam { pos: [-3.0 + r.drift, 1.125, r.pos], yaw: 0.0, pitch: 0.0, focal, cx: 160, cy: horizon };
         let mut scene = Scene3::new(cam);
         let (asphalt, rubber, white) = (ramp("ASPHALT"), ramp("RUBBER"), ramp("WHITE"));
         let here = (r.pos / 20.0).floor() as i32 * 20;
         let mut z = here - 20;
         while z < here + 440 {
             // Two lanes with a dark groove of rubber down each, a wall either side, and the stands behind.
-            let (z0, z1, lit) = (z as f64, z as f64 + 20.0, if z < 80 { 13 } else { 10 });
+            // The concrete of the launch pad, then asphalt laid in bands that flick past at speed.
+            let (z0, z1, lit) = (z as f64, z as f64 + 20.0, if z < 80 { 13 } else { 10 + (z / 20).rem_euclid(2) });
             for k in [-1.0, 1.0] {
                 scene.poly(&[at(k * 6.0, 0.0, z0), at(0.0, 0.0, z0), at(0.0, 0.0, z1), at(k * 6.0, 0.0, z1)], shade(asphalt, lit), shade(asphalt, lit + 1), -4000.0);
                 scene.poly(&[at(k * 4.0, 0.0, z0), at(k * 2.0, 0.0, z0), at(k * 2.0, 0.0, z1), at(k * 4.0, 0.0, z1)], shade(rubber, lit - 3), shade(asphalt, lit - 3), -3900.0);
@@ -3611,6 +3874,32 @@ impl Game {
         }
         for line in [0.0, QUARTER] {
             scene.poly(&[at(-6.0, 0.0, line), at(6.0, 0.0, line), at(6.0, 0.0, line + 0.5), at(-6.0, 0.0, line + 0.5)], shade(white, 26), shade(white, 26), -3700.0);
+        }
+        // Boards on the walls at sixty feet, three hundred and thirty, the eighth and a thousand,
+        // so the distance can be felt going by.
+        for (mark, name) in [(18.3, "YELLOW"), (100.6, "YELLOW"), (201.2, "ORANGE"), (304.8, "YELLOW")] {
+            if mark < r.pos - 2.0 || mark > r.pos + 440.0 {
+                continue;
+            }
+            for k in [-1.0, 1.0] {
+                let board = ramp(name);
+                scene.poly(&[at(k * 7.1, 0.0, mark), at(k * 7.4, 0.0, mark), at(k * 7.4, 2.4, mark), at(k * 7.1, 2.4, mark)], shade(ramp("CHROME"), 8), shade(ramp("CHROME"), 8), -2950.0);
+                scene.poly(&[at(k * 7.0, 1.4, mark), at(k * 8.8, 1.4, mark), at(k * 8.8, 2.6, mark), at(k * 7.0, 2.6, mark)], shade(board, 24), shade(board, 22), -2900.0);
+            }
+        }
+        // The finish: a gantry over both lanes, chequered.
+        if QUARTER < r.pos + 440.0 && QUARTER > r.pos - 2.0 {
+            let z = QUARTER;
+            for k in [-1.0, 1.0] {
+                scene.poly(&[at(k * 7.2, 0.0, z), at(k * 7.7, 0.0, z), at(k * 7.7, 6.2, z), at(k * 7.2, 6.2, z)], shade(ramp("CHROME"), 10), shade(ramp("CHROME"), 10), -2950.0);
+            }
+            for i in 0..12 {
+                for row in 0..2 {
+                    let (x0, y0) = (-7.2 + i as f64 * 1.2, 5.0 + row as f64 * 0.6);
+                    let c = if (i + row) % 2 == 0 { shade(white, 30) } else { shade(rubber, 2) };
+                    scene.poly(&[at(x0, y0, z), at(x0 + 1.2, y0, z), at(x0 + 1.2, y0 + 0.6, z), at(x0, y0 + 0.6, z)], c, c, -2900.0);
+                }
+            }
         }
         // Whoever is in the other lane, from behind: where he is has to be worked out before the scene is spent.
         let him = (!r.alone()).then(|| self.opponent()).flatten().and_then(|rv| {
@@ -3927,13 +4216,30 @@ impl Game {
             let (pic, tint, mirror) = &looks[id];
             if *mirror { s.picture_sized_mirror(pic, x, y, w, h, Some(tint)) } else { s.picture_sized(pic, x, y, w, h, Some(tint)) }
         });
-        // One that would be written over another goes on the line above it.
+        // One that would be written over another goes on the line above it; one that would be
+        // written over the gauges' words or the map in the corner goes below them.
         let mut put: Vec<(i32, i32, i32)> = Vec::new();
+        let mut keep_out = vec![(210, 13, 96, 38)];
+        if !out {
+            let cell = if cols.max(depth) <= 8 { 7 } else { 4 };
+            keep_out.push((42, 14, cols * cell + 4, depth * cell + 4));
+        }
         for (x, y, name, near) in &names {
             let (wide, mut y) = (name.len() as i32 * 8, *y);
             let left = (x - wide / 2).clamp(2, 318 - wide);
-            while put.iter().any(|&(l, w, py)| (py - y).abs() < 9 && left < l + w && l < left + wide) {
-                y -= 9;
+            let mut clear = false;
+            for _ in 0..12 {
+                if let Some(&(_, ky, _, kh)) = keep_out.iter().find(|&&(kx, ky, kw, kh)| left < kx + kw && kx < left + wide && y + 9 > ky && y < ky + kh) {
+                    y = ky + kh + 1;
+                } else if put.iter().any(|&(l, w, py)| (py - y).abs() < 9 && left < l + w && l < left + wide) {
+                    y -= 9;
+                } else {
+                    clear = true;
+                    break;
+                }
+            }
+            if !clear {
+                continue;
             }
             put.push((left, wide, y));
             s.text_sh(left, y, name, if *near { WHITE } else { shade(ramp("GOLD"), 28) }, BLACK);
@@ -3986,8 +4292,10 @@ impl Game {
         s.disc(ux, uy, 1, shade(ramp("RED"), 28));
         }
         let gas = self.owned().map_or(0.0, |o| o.gas);
-        s.text_sh(216, 18, &format!("GAS {gas:.1}"), if gas < 1.0 { shade(ramp("RED"), 27) } else { shade(ramp("WHITE"), 26) }, BLACK);
         let (limit, cops) = road_here.as_ref().map_or((map.limit, map.cops), |r| (r.limit, r.cops));
+        // A dark plate behind the gauges' words, so the signs over the road never run into them.
+        s.darken(212, 15, 92, if cops > 0 { 31 } else { 22 }, 12);
+        s.text_sh(216, 18, &format!("GAS {gas:.1}"), if gas < 1.0 { shade(ramp("RED"), 27) } else { shade(ramp("WHITE"), 26) }, BLACK);
         let fast = cops > 0 && town.speed * 2.237 > limit + 10.0;
         s.text_sh(216, 27, &format!("MPH {:3}", (town.speed * 2.237) as i32), shade(ramp(if fast { "RED" } else { "WHITE" }), 26), BLACK);
         if cops > 0 {

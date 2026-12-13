@@ -628,6 +628,7 @@ impl Game {
             s.text_sh(44, 36, &format!("LIMIT {}", road.limit as i32), if mph > road.limit + 10.0 { red } else { white }, BLACK);
         }
         let gas = self.owned().map_or(0.0, |o| o.gas);
+        s.darken(212, 15, 92, 22, 12);
         s.text_sh(216, 18, &format!("GAS {gas:.1}"), if gas < 1.0 { red } else { white }, BLACK);
         if let Some(b) = &trip.transmission {
             s.text_sh(280, 27, &format!("G{}", b.gear + 1), if b.rpm > b.redline - 700.0 { red } else { white }, BLACK);
